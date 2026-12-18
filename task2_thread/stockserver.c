@@ -1,5 +1,6 @@
 #include "csapp.h"
 #define MAX_CLIENT 100
+#define MAX_STOCK 98 // stockId 배열 크기 99에서 끝 표시(0) 한 칸을 뺀 값
 struct item
 {
     int ID;
@@ -12,8 +13,18 @@ struct item
     struct item *right;
 };
 struct item *root = NULL;
-int stockId[99];
-// sem_t mutex;
+int stockId[MAX_STOCK + 1];
+sem_t file_mutex; // stock.txt 저장은 한 번에 한 스레드만
+
+// 응답은 항상 MAXLINE 바이트로 보낸다 (클라이언트가 MAXLINE 바이트씩 읽음).
+// 짧은 문자열을 그대로 MAXLINE 길이로 보내면 문자열 뒤의 메모리까지 읽게 되므로,
+// 0으로 채운 버퍼에 복사한 뒤 보낸다.
+void send_reply(int connfd, const char *msg)
+{
+    char reply[MAXLINE] = "";
+    snprintf(reply, sizeof(reply), "%s", msg);
+    Rio_writen(connfd, reply, MAXLINE);
+}
 typedef struct
 {
     int *buf;
@@ -82,6 +93,8 @@ void save_inorder(struct item *node, FILE *fp)
 }
 void save_file() // 1. 프로그램 종료 시 호출되어 파일에 저장 2. 클라이언트 연결이 끊어질 때마다 호출되어 파일에 저장
 {
+    // 여러 스레드가 동시에 같은 파일을 열어 쓰면 내용이 섞이므로 한 번에 하나씩 저장한다.
+    P(&file_mutex);
     FILE *fp = fopen("stock.txt", "w");
     if (fp == NULL)
     {
@@ -90,6 +103,7 @@ void save_file() // 1. 프로그램 종료 시 호출되어 파일에 저장 2. 
     }
     save_inorder(root, fp); // 중위 순회로 파일에 저장
     fclose(fp);
+    V(&file_mutex);
     printf("file saved\n");
 }
 void sigint_handler(int sig)
@@ -150,9 +164,9 @@ int service2client(int connfd)
         else if (!strncmp(buf, "buy", 3))
         {
             int id, n;
-            if (sscanf(buf, "buy %d %d", &id, &n) != 2)
+            if (sscanf(buf, "buy %d %d", &id, &n) != 2 || n <= 0) // 수량이 0 이하면 잘못된 명령
             {
-                Rio_writen(connfd, "wrong command\n", MAXLINE);
+                send_reply(connfd, "wrong command\n");
                 continue;
             }
             struct item *cur = root;
@@ -167,27 +181,24 @@ int service2client(int connfd)
             }
             if (!cur)
             {
-                Rio_writen(connfd, "No such item\n", MAXLINE);
+                send_reply(connfd, "No such item\n");
                 continue;
             }
+            // 잠금은 재고를 바꾸는 동안에만 쥐고, 느린 네트워크 전송은 잠금을 푼 뒤에 한다.
+            int ok;
             P(&cur->w);
-            if (cur->left_stock >= n)
-            {
+            ok = (cur->left_stock >= n);
+            if (ok)
                 cur->left_stock -= n;
-                Rio_writen(connfd, "[buy] success\n", MAXLINE);
-            }
-            else
-            {
-                Rio_writen(connfd, "Not enough left stock\n", MAXLINE);
-            }
             V(&cur->w);
+            send_reply(connfd, ok ? "[buy] success\n" : "Not enough left stock\n");
         }
         else if (!strncmp(buf, "sell", 4))
         {
             int id, n;
-            if (sscanf(buf, "sell %d %d", &id, &n) != 2)
+            if (sscanf(buf, "sell %d %d", &id, &n) != 2 || n <= 0) // 수량이 0 이하면 잘못된 명령
             {
-                Rio_writen(connfd, "wrong command\n", MAXLINE);
+                send_reply(connfd, "wrong command\n");
                 continue;
             }
 
@@ -204,23 +215,23 @@ int service2client(int connfd)
 
             if (!cur)
             {
-                Rio_writen(connfd, "No such item\n", MAXLINE);
+                send_reply(connfd, "No such item\n");
                 continue;
             }
 
             P(&cur->w);
             cur->left_stock += n;
-            Rio_writen(connfd, "[sell] success\n", MAXLINE);
             V(&cur->w);
+            send_reply(connfd, "[sell] success\n");
         }
         else if (!strcmp(buf, "exit\n"))
         {
-            Rio_writen(connfd, "exit\n", MAXLINE);
+            send_reply(connfd, "exit\n");
             return 1;
         }
         else
         {
-            Rio_writen(connfd, "wrong command\n", MAXLINE);
+            send_reply(connfd, "wrong command\n");
             continue;
         }
     }
@@ -267,8 +278,14 @@ void open_file()
     }
     int id, stock, price;
     int idx = 0;
-    while (fscanf(fp, "%d %d %d", &id, &stock, &price) != EOF)
+    // 세 값을 모두 읽은 줄만 처리한다 (형식이 틀린 줄에서 멈추지 않고 도는 문제 방지)
+    while (fscanf(fp, "%d %d %d", &id, &stock, &price) == 3)
     {
+        if (idx >= MAX_STOCK)
+        {
+            printf("stock.txt: %d개를 넘는 종목은 무시합니다\n", MAX_STOCK);
+            break;
+        }
         struct item *new = (struct item *)Malloc(sizeof(struct item));
         new->ID = id;
         new->left_stock = stock;
@@ -286,6 +303,12 @@ void open_file()
 void *thread(void *vargp)
 {
     Pthread_detach(pthread_self());
+    // Ctrl+C(SIGINT)는 메인 스레드만 받게 한다. 작업 스레드가 파일 잠금을 쥔 채
+    // 신호 처리기에서 같은 잠금을 다시 기다리면 멈추기 때문이다.
+    sigset_t mask;
+    Sigemptyset(&mask);
+    Sigaddset(&mask, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &mask, NULL);
     while (1)
     {
         int connfd = sbuf_remove(&sbuf); // 버퍼에서 연결 소켓을 가져옴
@@ -296,6 +319,7 @@ void *thread(void *vargp)
 }
 int main(int argc, char **argv)
 {
+    Sem_init(&file_mutex, 0, 1);
     Signal(SIGINT, sigint_handler);
     int listenfd, connfd;
     socklen_t clientlen;

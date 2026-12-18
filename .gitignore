@@ -1,0 +1,11 @@
+# 빌드 결과
+event_server
+thread_server
+stockclient
+multiclient
+*.o
+
+# 실행 중 바뀌는 데이터
+stock.txt
+
+.DS_Store

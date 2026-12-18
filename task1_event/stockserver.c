@@ -1,4 +1,5 @@
 #include "csapp.h"
+#define MAX_STOCK 98 // stockId 배열 크기 99에서 끝 표시(0) 한 칸을 뺀 값
 struct item
 {
     int ID;
@@ -9,8 +10,18 @@ struct item
     struct item *right;
 };
 struct item *root = NULL;
-int stockId[99];
+int stockId[MAX_STOCK + 1];
 int byte_cnt = 0;
+
+// 응답은 항상 MAXLINE 바이트로 보낸다 (클라이언트가 MAXLINE 바이트씩 읽음).
+// 짧은 문자열을 그대로 MAXLINE 길이로 보내면 문자열 뒤의 메모리까지 읽게 되므로,
+// 0으로 채운 버퍼에 복사한 뒤 보낸다.
+void send_reply(int connfd, const char *msg)
+{
+    char reply[MAXLINE] = "";
+    snprintf(reply, sizeof(reply), "%s", msg);
+    Rio_writen(connfd, reply, MAXLINE);
+}
 typedef struct
 {
     int maxfd;
@@ -99,9 +110,15 @@ void open_file()
 
     int id, stock, price;
     int idx = 0;
-    while (fscanf(fp, "%d %d %d", &id, &stock, &price) != EOF)
+    // 세 값을 모두 읽은 줄만 처리한다 (형식이 틀린 줄에서 멈추지 않고 도는 문제 방지)
+    while (fscanf(fp, "%d %d %d", &id, &stock, &price) == 3)
     {
-        struct item *new = (struct item *)malloc(sizeof(struct item));
+        if (idx >= MAX_STOCK)
+        {
+            printf("stock.txt: %d개를 넘는 종목은 무시합니다\n", MAX_STOCK);
+            break;
+        }
+        struct item *new = (struct item *)Malloc(sizeof(struct item));
         new->ID = id;
         new->left_stock = stock;
         new->price = price;
@@ -110,6 +127,7 @@ void open_file()
         stockId[idx++] = id;
         insert_item(new);
     }
+    stockId[idx] = 0;
 
     fclose(fp);
 }
@@ -151,126 +169,132 @@ void check_clients(pool *p)
 {
     int i, connfd, n;
     char buf[MAXLINE];
-    rio_t rio;
+    rio_t *rio;
     for (i = 0; (i <= p->maxi) && (p->nready > 0); i++)
     {
         connfd = p->clientfd[i];
-        rio = p->clientrio[i];
+        // 구조체를 복사하지 않고 가리킨다. 복사본에 읽어 둔 데이터는 함수가 끝나면 사라지기 때문
+        rio = &p->clientrio[i];
         if ((connfd > 0) && (FD_ISSET(connfd, &p->ready_set))) // 읽기 가능한 소켓인지 확인
         {
-            p->nready--;                                      // 읽기 가능한 소켓이 발견되면 nready 감소
-            if ((n = Rio_readlineb(&rio, buf, MAXLINE)) != 0) // 클라이언트로부터 데이터 읽기
+            p->nready--;                                     // 읽기 가능한 소켓이 발견되면 nready 감소
+            // 한 번에 여러 줄이 도착하면 rio 버퍼에 남은 줄까지 모두 처리한다.
+            // 소켓에서는 이미 읽어 왔기 때문에 select()가 다시 알려 주지 않는다.
+            do
             {
-                byte_cnt += n;
-                printf("Server received %d (%d total) bytes on fd %d\n", n, byte_cnt, connfd);
-                if (!strcmp(buf, "show\n"))
+                if ((n = Rio_readlineb(rio, buf, MAXLINE)) != 0) // 클라이언트로부터 데이터 읽기
                 {
-                    int idx = 0;
-                    char ret[MAXLINE] = "";
-                    while (stockId[idx] != 0)
+                    byte_cnt += n;
+                    printf("Server received %d (%d total) bytes on fd %d\n", n, byte_cnt, connfd);
+                    if (!strcmp(buf, "show\n"))
                     {
-                        struct item *cur = root;
-                        while (cur)
+                        int idx = 0;
+                        char ret[MAXLINE] = "";
+                        while (stockId[idx] != 0)
                         {
-                            if (cur->ID == stockId[idx])
+                            struct item *cur = root;
+                            while (cur)
+                            {
+                                if (cur->ID == stockId[idx])
+                                    break;
+                                else if (cur->ID < stockId[idx])
+                                    cur = cur->right;
+                                else
+                                    cur = cur->left;
+                            }
+                            if (!cur)
                                 break;
-                            else if (cur->ID < stockId[idx])
-                                cur = cur->right;
-                            else
-                                cur = cur->left;
-                        }
-                        if (!cur)
-                            break;
 
-                        char tmp[64]; // 한 줄 정보 (ID stock price\n)를 문자열로 만들기 위한 임시 버퍼 (64는 넉넉한 값)
-                        snprintf(tmp, sizeof(tmp), "%d %d %d\n", cur->ID, cur->left_stock, cur->price);
-                        if (strlen(ret) + strlen(tmp) >= MAXLINE)
-                            break;
-                        strcat(ret, tmp);
-                        idx++;
+                            char tmp[64]; // 한 줄 정보 (ID stock price\n)를 문자열로 만들기 위한 임시 버퍼 (64는 넉넉한 값)
+                            snprintf(tmp, sizeof(tmp), "%d %d %d\n", cur->ID, cur->left_stock, cur->price);
+                            if (strlen(ret) + strlen(tmp) >= MAXLINE)
+                                break;
+                            strcat(ret, tmp);
+                            idx++;
+                        }
+                        Rio_writen(connfd, ret, MAXLINE);
                     }
-                    Rio_writen(connfd, ret, MAXLINE);
-                }
-                else if (!strncmp(buf, "buy", 3))
-                {
-                    int id, n, argnum;
-                    argnum = sscanf(buf, "buy %d %d", &id, &n);
-                    if (argnum != 2)
+                    else if (!strncmp(buf, "buy", 3))
                     {
-                        Rio_writen(connfd, "wrong command\n", MAXLINE);
-                        continue;
-                    }
-                    struct item *cur = root;
-                    while (cur != NULL)
-                    {
-                        if (cur->ID == id)
-                            break;
-                        else if (cur->ID > id)
-                            cur = cur->left;
+                        int id, n, argnum;
+                        argnum = sscanf(buf, "buy %d %d", &id, &n);
+                        if (argnum != 2 || n <= 0) // 수량이 0 이하면 잘못된 명령
+                        {
+                            send_reply(connfd, "wrong command\n");
+                            continue;
+                        }
+                        struct item *cur = root;
+                        while (cur != NULL)
+                        {
+                            if (cur->ID == id)
+                                break;
+                            else if (cur->ID > id)
+                                cur = cur->left;
+                            else
+                                cur = cur->right;
+                        }
+                        if (cur == NULL)
+                        {
+                            send_reply(connfd, "No such item\n");
+                        }
+                        else if (cur->left_stock >= n)
+                        {
+                            cur->left_stock -= n;
+                            send_reply(connfd, "[buy] success\n");
+                        }
                         else
-                            cur = cur->right;
+                        {
+                            send_reply(connfd, "Not enough left stock\n");
+                        }
                     }
-                    if (cur == NULL)
+                    else if (!strncmp(buf, "sell", 4))
                     {
-                        Rio_writen(connfd, "No such item\n", MAXLINE);
+                        int id, n, argnum;
+                        argnum = sscanf(buf, "sell %d %d", &id, &n);
+                        if (argnum != 2 || n <= 0) // 수량이 0 이하면 잘못된 명령
+                        {
+                            send_reply(connfd, "wrong command\n");
+                            continue;
+                        }
+                        struct item *cur = root;
+                        while (cur != NULL)
+                        {
+                            if (cur->ID == id)
+                                break;
+                            else if (cur->ID > id)
+                                cur = cur->left;
+                            else
+                                cur = cur->right;
+                        }
+                        if (cur == NULL)
+                        {
+                            send_reply(connfd, "No such item\n");
+                        }
+                        else
+                        {
+                            cur->left_stock += n;
+                            send_reply(connfd, "[sell] success\n");
+                        }
                     }
-                    else if (cur->left_stock >= n)
+                    else if (!strcmp(buf, "exit\n"))
                     {
-                        cur->left_stock -= n;
-                        Rio_writen(connfd, "[buy] success\n", MAXLINE);
+                        send_reply(connfd, "exit\n");
+                        Close(connfd);
+                        FD_CLR(connfd, &p->read_set);
+                        p->clientfd[i] = -1;
                     }
                     else
                     {
-                        Rio_writen(connfd, "Not enough left stock\n", MAXLINE);
+                        send_reply(connfd, "wrong command\n");
                     }
                 }
-                else if (!strncmp(buf, "sell", 4))
+                else // 클라이언트가 연결을 종료한 경우
                 {
-                    int id, n, argnum;
-                    argnum = sscanf(buf, "sell %d %d", &id, &n);
-                    if (argnum != 2)
-                    {
-                        Rio_writen(connfd, "wrong command\n", MAXLINE);
-                        continue;
-                    }
-                    struct item *cur = root;
-                    while (cur != NULL)
-                    {
-                        if (cur->ID == id)
-                            break;
-                        else if (cur->ID > id)
-                            cur = cur->left;
-                        else
-                            cur = cur->right;
-                    }
-                    if (cur == NULL)
-                    {
-                        Rio_writen(connfd, "No such item\n", MAXLINE);
-                    }
-                    else
-                    {
-                        cur->left_stock += n;
-                        Rio_writen(connfd, "[sell] success\n", MAXLINE);
-                    }
+                    Close(connfd);                // 소켓 닫기
+                    FD_CLR(connfd, &p->read_set); // 읽기 집합에서 제거
+                    p->clientfd[i] = -1;          // 클라이언트 소켓을 -1로 설정
                 }
-                else if (!strcmp(buf, "exit\n"))
-                {
-                    Rio_writen(connfd, "exit\n", MAXLINE);
-                    Close(connfd);
-                    FD_CLR(connfd, &p->read_set);
-                    p->clientfd[i] = -1;
-                }
-                else
-                {
-                    Rio_writen(connfd, "wrong command\n", MAXLINE);
-                }
-            }
-            else // 클라이언트가 연결을 종료한 경우
-            {
-                Close(connfd);                // 소켓 닫기
-                FD_CLR(connfd, &p->read_set); // 읽기 집합에서 제거
-                p->clientfd[i] = -1;          // 클라이언트 소켓을 -1로 설정
-            }
+            } while (p->clientfd[i] != -1 && rio->rio_cnt > 0);
         }
     }
 }
